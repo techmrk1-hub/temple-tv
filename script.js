@@ -12,6 +12,7 @@ let flyers = [];
 let currentFlyerIndex = 0;
 
 let specialEvents = [];
+let upcomingEvents = [];
 
 let weeklyScheduleRows = [];
 let weeklyScheduleLoaded = false;
@@ -2851,143 +2852,88 @@ function getProgramTimeStatus(
    COMBINE SCHEDULE
 ========================================================== */
 
-function getProgramsForDate(
-  date
-) {
+// Compare titles independent of case, whitespace and common separators.
+function scheduleTitleKey(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s\-–—:;,.()]+/g, " ")
+    .trim();
+}
 
-  const programs =
-    [];
+function scheduleTimeKey(value) {
+  const minutes = parseTimeToMinutes(value);
+  return minutes === null
+    ? String(value || "").trim().toUpperCase()
+    : String(minutes);
+}
 
+function getProgramsForDate(date) {
+  const programs = [];
+  const eventAliases = [];
+  const key = dateKey(date);
 
-  getRegularPrograms(
-    date
-  )
-  .forEach(
-    program => {
-
-      programs.push(
-        {
-
-          title:
-            program.title,
-
-          time:
-            program.time,
-
-          endTime:
-            program.endTime ||
-            ""
-
-        }
-      );
-
-    }
-  );
-
-
-  const key =
-    dateKey(
-      date
+  function addProgram(title, time, endTime) {
+    const titleKey = scheduleTitleKey(title);
+    const timeKey = scheduleTimeKey(time);
+    const duplicate = programs.some(program =>
+      scheduleTitleKey(program.title) === titleKey &&
+      scheduleTimeKey(program.time) === timeKey
     );
 
+    if (!duplicate) {
+      programs.push({ title, time, endTime: endTime || "" });
+    }
+  }
+
+  // Retain weekly schedule date overrides and end times.
+  getRegularPrograms(date).forEach(program =>
+    addProgram(program.title, program.time, program.endTime)
+  );
 
   specialEvents
-    .filter(
-      event =>
-        event.date ===
-        key
-    )
-    .forEach(
-      event => {
+    .filter(event => event.date === key)
+    .forEach(event => {
+      const title = event.program || event.event || "Special Temple Program";
+      addProgram(title, event.time, event.endTime);
 
-        const title =
-          event.program ||
-          event.event ||
-          "Special Temple Program";
+      // A ticker may describe this same program as "Event - Program".
+      const aliases = [
+        title,
+        event.event,
+        [event.event, event.program].filter(Boolean).join(" ")
+      ].map(scheduleTitleKey).filter(Boolean);
 
+      eventAliases.push({
+        titles: aliases,
+        time: scheduleTimeKey(event.time)
+      });
+    });
 
-        const duplicate =
-          programs.some(
-            program =>
-              String(
-                program.title
-              )
-              .trim()
-              .toLowerCase()
-              ===
-              String(
-                title
-              )
-              .trim()
-              .toLowerCase()
-          );
-
-
-        if (
-          !duplicate
-        ) {
-
-          programs.push(
-            {
-
-              title,
-
-              time:
-                event.time,
-
-              endTime:
-                event.endTime ||
-                ""
-
-            }
-          );
-
-        }
-
-      }
-    );
-
-
-  programs.sort(
-    (
-      a,
-      b
-    ) => {
-
-      const aTime =
-        parseTimeToMinutes(
-          a.time
-        );
-
-      const bTime =
-        parseTimeToMinutes(
-          b.time
-        );
-
-
-      return (
-        (
-          aTime ===
-          null
-            ?
-            9999
-            :
-            aTime
-        )
-        -
-        (
-          bTime ===
-          null
-            ?
-            9999
-            :
-            bTime
-        )
+  upcomingEvents
+    .filter(event => dateKey(event.date) === key)
+    .forEach(event => {
+      const titleKey = scheduleTitleKey(event.title);
+      const timeKey = scheduleTimeKey(event.time);
+      const duplicate = eventAliases.some(alias =>
+        alias.titles.includes(titleKey) &&
+        (alias.time === timeKey || !timeKey)
+      ) || programs.some(program =>
+        scheduleTitleKey(program.title) === titleKey &&
+        (scheduleTimeKey(program.time) === timeKey || !timeKey)
       );
 
-    }
-  );
+      if (!duplicate) {
+        addProgram(event.title, event.time, "");
+      }
+    });
 
+  programs.sort((a, b) => {
+    const aTime = parseTimeToMinutes(a.time);
+    const bTime = parseTimeToMinutes(b.time);
+    return (aTime === null ? 9999 : aTime) -
+      (bTime === null ? 9999 : bTime);
+  });
 
   return programs;
 }
@@ -3237,6 +3183,9 @@ async function loadUpcomingEvents() {
       2
     ) {
 
+      upcomingEvents = [];
+      renderTodaySchedule();
+      renderTomorrowSchedule();
       showUpcomingFallback();
 
       return;
@@ -3363,8 +3312,9 @@ async function loadUpcomingEvents() {
 
 
       if (
-        eventDate <
-        today
+        Number.isNaN(eventDate.getTime()) ||
+        dateKey(eventDate) !== normalized ||
+        eventDate < today
       ) {
 
         continue;
@@ -3464,6 +3414,11 @@ async function loadUpcomingEvents() {
       }
     );
 
+
+    // Use the same successfully loaded events for both schedule cards and ticker.
+    upcomingEvents = events;
+    renderTodaySchedule();
+    renderTomorrowSchedule();
 
     if (
       !events.length
@@ -4876,7 +4831,9 @@ async function initializeTempleTV() {
 
       loadWeeklySchedule(),
 
-      loadSpecialEvents()
+      loadSpecialEvents(),
+
+      loadUpcomingEvents()
 
     ]
   );
@@ -4897,8 +4854,6 @@ async function initializeTempleTV() {
       loadAnnouncements(),
 
       loadRemoteFlyers(),
-
-      loadUpcomingEvents(),
 
       loadBGMPlaylist()
 
