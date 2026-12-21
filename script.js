@@ -776,9 +776,18 @@ async function tryPlayBGM() {
     currentBGMMode === "NO_BGM"
   ) return;
 
+  if (getActiveNoBGMWindow()) {
+    startNoBGM();
+    return;
+  }
+
   try {
     musicElement.autoplay = true;
     await musicElement.play();
+    if (currentBGMMode === "NO_BGM") {
+      musicElement.pause();
+      return;
+    }
     bgmAutoplayBlockedLogged = false;
     showBGMHelp("");
   } catch (error) {
@@ -1894,15 +1903,9 @@ async function loadWeeklySchedule() {
         "program"
       );
 
-    const timeIndex =
-      headers.indexOf(
-        "time"
-      );
+    const timeIndex = headers.findIndex(header => ["time", "starttime"].includes(header.replace(/\s+/g, "")));
 
-    const endTimeIndex =
-      headers.indexOf(
-        "endtime"
-      );
+    const endTimeIndex = headers.findIndex(header => header.replace(/\s+/g, "") === "endtime");
 
     const activeIndex =
       headers.indexOf(
@@ -2104,8 +2107,7 @@ async function loadWeeklySchedule() {
     );
 
 
-    weeklyScheduleLoaded =
-      false;
+    // Keep the last successful schedule if a refresh fails.
 
   }
 
@@ -2517,10 +2519,9 @@ async function loadSpecialEvents() {
         "program"
       );
 
-    const timeIndex =
-      headers.indexOf(
-        "time"
-      );
+    const timeIndex = headers.findIndex(header => ["time", "starttime"].includes(header.replace(/\s+/g, "")));
+
+    const endTimeIndex = headers.findIndex(header => header.replace(/\s+/g, "") === "endtime");
 
     const activeIndex =
       headers.indexOf(
@@ -2632,8 +2633,7 @@ async function loadSpecialEvents() {
               :
               "",
 
-          endTime:
-            ""
+          endTime: endTimeIndex >= 0 ? String(row[endTimeIndex] || "").trim() : ""
 
         }
       );
@@ -2665,185 +2665,68 @@ async function loadSpecialEvents() {
    TIME
 ========================================================== */
 
-function parseTimeToMinutes(
-  value
-) {
-
-  if (
-    !value
-  ) {
-
+function parseTimeToMinutes(value) {
+  const text = String(value || "").trim().toUpperCase();
+  const match = text.match(/^(\d{1,2})(?::(\d{2})(?::\d{2})?)?\s*(AM|PM)?$/);
+  if (!match || (!match[2] && !match[3])) return null;
+  let hour = Number(match[1]);
+  const minute = Number(match[2] || 0);
+  if (minute > 59) return null;
+  if (match[3]) {
+    if (hour < 1 || hour > 12) return null;
+    hour = hour % 12 + (match[3] === "PM" ? 12 : 0);
+  } else if (hour > 24 || (hour === 24 && minute !== 0)) {
     return null;
-
   }
-
-
-  const text =
-    String(
-      value
-    )
-    .trim()
-    .toUpperCase();
-
-
-  let match =
-    text.match(
-      /^(\d{1,2}):(\d{2})\s*(AM|PM)$/
-    );
-
-
-  if (
-    match
-  ) {
-
-    let hour =
-      Number(
-        match[1]
-      );
-
-    const minute =
-      Number(
-        match[2]
-      );
-
-
-    if (
-      match[3] ===
-        "PM" &&
-      hour !==
-        12
-    ) {
-
-      hour +=
-        12;
-
-    }
-
-
-    if (
-      match[3] ===
-        "AM" &&
-      hour ===
-        12
-    ) {
-
-      hour =
-        0;
-
-    }
-
-
-    return (
-      hour *
-      60 +
-      minute
-    );
-
-  }
-
-
-  match =
-    text.match(
-      /^(\d{1,2}):(\d{2})$/
-    );
-
-
-  if (
-    match
-  ) {
-
-    return (
-      Number(
-        match[1]
-      ) *
-      60
-      +
-      Number(
-        match[2]
-      )
-    );
-
-  }
-
-
-  return null;
+  return hour * 60 + minute;
 }
 
+// Read separate end times, or a time range entered in the Time column.
+// Missing end times use the same 90-minute estimate as the schedule card.
+function getProgramMinutes(startValue, endValue) {
+  const time = String(startValue || "").trim();
+  const range = time.split(/\s*(?:[-–—]|\bto\b)\s*/i);
+  let start = parseTimeToMinutes(range[0]);
+  let inlineEnd = range.length === 2 ? parseTimeToMinutes(range[1]) : null;
+  // A shared AM/PM suffix is common: "9:30 - 10:30 AM".
+  if (range.length === 2) {
+    const startSuffix = range[0].match(/(AM|PM)$/i);
+    const endSuffix = range[1].match(/(AM|PM)$/i);
+    if (!startSuffix && endSuffix && /^\d{1,2}(?::\d{2})?$/.test(range[0])) {
+      const candidate = parseTimeToMinutes(range[0] + " " + endSuffix[1]);
+      if (candidate !== null && inlineEnd !== null) {
+        start = candidate;
+        if (start >= inlineEnd) start = (start + 720) % 1440;
+      }
+    } else if (startSuffix && !endSuffix && /^\d{1,2}(?::\d{2})?$/.test(range[1])) {
+      const candidate = parseTimeToMinutes(range[1] + " " + startSuffix[1]);
+      if (candidate !== null && start !== null) {
+        inlineEnd = candidate;
+        if (inlineEnd <= start) inlineEnd = (inlineEnd + 720) % 1440;
+      }
+    }
+  }
+  if (start === null || start >= 1440) return null;
+  const explicitEnd = parseTimeToMinutes(endValue);
+  const knownEnd = explicitEnd === null ? inlineEnd : explicitEnd;
+  let end = knownEnd;
+  if (end === null || end === start) end = start + 90;
+  else if (end < start) end += 1440;
+  return { start, end, hasEnd: knownEnd !== null && knownEnd !== start };
+}
 
 /* ==========================================================
    PROGRAM STATUS
 ========================================================== */
 
-function getProgramTimeStatus(
-  start,
-  end
-) {
-
-  const startMinutes =
-    parseTimeToMinutes(
-      start
-    );
-
-
-  if (
-    startMinutes ===
-    null
-  ) {
-
-    return {
-
-      current:
-        false,
-
-      completed:
-        false
-
-    };
-
-  }
-
-
-  let endMinutes =
-    parseTimeToMinutes(
-      end
-    );
-
-
-  if (
-    endMinutes ===
-    null
-  ) {
-
-    endMinutes =
-      startMinutes +
-      90;
-
-  }
-
-
-  const now =
-    new Date();
-
-
-  const nowMinutes =
-    now.getHours() *
-    60
-    +
-    now.getMinutes();
-
-
+function getProgramTimeStatus(start, end) {
+  const minutes = getProgramMinutes(start, end);
+  if (!minutes) return {current: false, completed: false};
+  const now = new Date();
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
   return {
-
-    current:
-      nowMinutes >=
-        startMinutes &&
-      nowMinutes <
-        endMinutes,
-
-    completed:
-      nowMinutes >=
-        endMinutes
-
+    current: nowMinutes >= minutes.start && nowMinutes < minutes.end,
+    completed: nowMinutes >= minutes.end
   };
 }
 
@@ -2862,7 +2745,7 @@ function scheduleTitleKey(value) {
 }
 
 function scheduleTimeKey(value) {
-  const minutes = parseTimeToMinutes(value);
+  const minutes = getProgramMinutes(value)?.start ?? null;
   return minutes === null
     ? String(value || "").trim().toUpperCase()
     : String(minutes);
@@ -2876,14 +2759,22 @@ function getProgramsForDate(date) {
   function addProgram(title, time, endTime) {
     const titleKey = scheduleTitleKey(title);
     const timeKey = scheduleTimeKey(time);
-    const duplicate = programs.some(program =>
+    const duplicate = programs.find(program =>
       scheduleTitleKey(program.title) === titleKey &&
       scheduleTimeKey(program.time) === timeKey
     );
 
     if (!duplicate) {
-      programs.push({ title, time, endTime: endTime || "" });
+      const item = { title, time, endTime: endTime || "" };
+      programs.push(item);
+      return item;
     }
+    const existing = getProgramMinutes(duplicate.time, duplicate.endTime);
+    const incoming = getProgramMinutes(time, endTime);
+    if (incoming?.hasEnd && !existing?.hasEnd) {
+      duplicate.endTime = endTime || String(Math.floor((incoming.end % 1440) / 60)).padStart(2, "0") + ":" + String(incoming.end % 60).padStart(2, "0");
+    }
+    return duplicate;
   }
 
   // Retain weekly schedule date overrides and end times.
@@ -2895,7 +2786,7 @@ function getProgramsForDate(date) {
     .filter(event => event.date === key)
     .forEach(event => {
       const title = event.program || event.event || "Special Temple Program";
-      addProgram(title, event.time, event.endTime);
+      const program = addProgram(title, event.time, event.endTime);
 
       // A ticker may describe this same program as "Event - Program".
       const aliases = [
@@ -2906,7 +2797,8 @@ function getProgramsForDate(date) {
 
       eventAliases.push({
         titles: aliases,
-        time: scheduleTimeKey(event.time)
+        time: scheduleTimeKey(event.time),
+        program
       });
     });
 
@@ -2915,22 +2807,25 @@ function getProgramsForDate(date) {
     .forEach(event => {
       const titleKey = scheduleTitleKey(event.title);
       const timeKey = scheduleTimeKey(event.time);
-      const duplicate = eventAliases.some(alias =>
+      const alias = eventAliases.find(alias =>
         alias.titles.includes(titleKey) &&
         (alias.time === timeKey || !timeKey)
-      ) || programs.some(program =>
+      );
+      const duplicate = alias?.program || programs.find(program =>
         scheduleTitleKey(program.title) === titleKey &&
         (scheduleTimeKey(program.time) === timeKey || !timeKey)
       );
 
       if (!duplicate) {
-        addProgram(event.title, event.time, "");
+        addProgram(event.title, event.time, event.endTime);
+      } else if (timeKey) {
+        addProgram(duplicate.title, event.time, event.endTime);
       }
     });
 
   programs.sort((a, b) => {
-    const aTime = parseTimeToMinutes(a.time);
-    const bTime = parseTimeToMinutes(b.time);
+    const aTime = getProgramMinutes(a.time)?.start ?? null;
+    const bTime = getProgramMinutes(b.time)?.start ?? null;
     return (aTime === null ? 9999 : aTime) -
       (bTime === null ? 9999 : bTime);
   });
@@ -3216,10 +3111,9 @@ async function loadUpcomingEvents() {
         "event"
       );
 
-    const timeIndex =
-      headers.indexOf(
-        "time"
-      );
+    const timeIndex = headers.findIndex(header => ["time", "starttime"].includes(header.replace(/\s+/g, "")));
+
+    const endTimeIndex = headers.findIndex(header => header.replace(/\s+/g, "") === "endtime");
 
     const activeIndex =
       headers.indexOf(
@@ -3243,6 +3137,9 @@ async function loadUpcomingEvents() {
       0
     );
 
+
+    const yesterday = new Date(today);
+    yesterday.setDate(yesterday.getDate() - 1);
 
     const events =
       [];
@@ -3314,7 +3211,7 @@ async function loadUpcomingEvents() {
       if (
         Number.isNaN(eventDate.getTime()) ||
         dateKey(eventDate) !== normalized ||
-        eventDate < today
+        eventDate < yesterday
       ) {
 
         continue;
@@ -3366,6 +3263,7 @@ async function loadUpcomingEvents() {
               :
               "",
 
+          endTime: endTimeIndex >= 0 ? String(row[endTimeIndex] || "").trim() : "",
           order:
             orderIndex >= 0
               ?
@@ -3420,8 +3318,10 @@ async function loadUpcomingEvents() {
     renderTodaySchedule();
     renderTomorrowSchedule();
 
+    // Keep yesterday for overnight BGM silence, but never show it in the ticker.
+    const tickerEvents = events.filter(event => event.date >= today);
     if (
-      !events.length
+      !tickerEvents.length
     ) {
 
       showUpcomingFallback();
@@ -3432,7 +3332,7 @@ async function loadUpcomingEvents() {
 
 
     upcomingEventsText.textContent =
-      events
+      tickerEvents
         .map(
           event => {
 
@@ -4029,6 +3929,11 @@ async function loadBGMPlaylist() {
       silenceWindows
         .sort((a, b) => a.order - b.order);
 
+    if (getActiveNoBGMWindow() || currentBGMMode === "NO_BGM") {
+      evaluateBGMSchedule();
+      return;
+    }
+
 
     if (
       currentBGMMode === "DEFAULT" &&
@@ -4161,7 +4066,7 @@ function playCurrentBGMTrack(
 
   if (
     !musicElement ||
-    !currentBGMPlaylist.length
+    !currentBGMPlaylist.length || currentBGMMode === "NO_BGM"
   ) {
 
     return;
@@ -4401,10 +4306,30 @@ function startSpecialBGM(
    NO BGM / PUJA SILENCE WINDOW
 ========================================================== */
 
-function getActiveNoBGMWindow() {
+function getActiveProgramSilence(now = new Date()) {
+  for (const offset of [-1, 0, 1]) {
+    const day = new Date(now);
+    day.setDate(day.getDate() + offset);
+    day.setHours(0, 0, 0, 0);
+    for (const program of getProgramsForDate(day)) {
+      const minutes = getProgramMinutes(program.time, program.endTime);
+      if (!minutes) continue;
+      const start = new Date(day);
+      start.setMinutes(minutes.start - 5);
+      const end = new Date(day);
+      end.setMinutes(minutes.end);
+      if (now >= start && now < end) {
+        return { program: program.title, start, end };
+      }
+    }
+  }
+  return null;
+}
 
-  const now =
-    new Date();
+function getActiveNoBGMWindow(now = new Date()) {
+
+  const programSilence = getActiveProgramSilence(now);
+  if (programSilence) return programSilence;
 
 
   return noBGMWindows.find(
@@ -4429,6 +4354,7 @@ function startNoBGM() {
     currentBGMMode ===
     "NO_BGM"
   ) {
+    if (musicElement && !musicElement.paused) musicElement.pause();
     return;
   }
 
@@ -4440,17 +4366,16 @@ function startNoBGM() {
       musicElement
         ? (musicElement.currentTime || 0)
         : 0,
-    specialSignature: currentSpecialSignature
+    specialSignature: currentSpecialSignature,
+    trackKey: currentBGMPlaylist[currentBGMIndex]?.originalUrl || currentBGMPlaylist[currentBGMIndex]?.url || ""
   };
 
 
+  currentBGMMode = "NO_BGM";
   if (musicElement) {
+    musicElement.autoplay = false;
     musicElement.pause();
   }
-
-
-  currentBGMMode =
-    "NO_BGM";
 }
 
 
@@ -4488,15 +4413,11 @@ function resumeAfterNoBGM() {
     currentBGMPlaylist =
       special;
 
-    currentBGMIndex =
-      Math.min(
-        saved.index || 0,
-        currentBGMPlaylist.length - 1
-      );
-
-    playCurrentBGMTrack(
-      saved.time || 0
+    const restoredIndex = currentBGMPlaylist.findIndex(track =>
+      (track.originalUrl || track.url) === saved.trackKey
     );
+    currentBGMIndex = restoredIndex >= 0 ? restoredIndex : 0;
+    playCurrentBGMTrack(restoredIndex >= 0 ? saved.time || 0 : 0);
 
     return;
   }
@@ -4518,21 +4439,21 @@ function resumeAfterNoBGM() {
     currentBGMPlaylist =
       defaultBGMPlaylist;
 
-    currentBGMIndex =
-      Math.min(
-        saved.index || 0,
-        currentBGMPlaylist.length - 1
-      );
-
-    playCurrentBGMTrack(
-      saved.time || 0
+    const restoredIndex = currentBGMPlaylist.findIndex(track =>
+      (track.originalUrl || track.url) === saved.trackKey
     );
+    currentBGMIndex = restoredIndex >= 0 ? restoredIndex : 0;
+    playCurrentBGMTrack(restoredIndex >= 0 ? saved.time || 0 : 0);
 
     return;
   }
 
 
   if (special.length) {
+    if (saved?.mode === "DEFAULT") {
+      savedDefaultIndex = saved.index;
+      savedDefaultTime = saved.time;
+    }
     currentSpecialSignature =
       specialSignature;
     startSpecialBGM(
@@ -4543,7 +4464,7 @@ function resumeAfterNoBGM() {
 
 
   if (defaultBGMPlaylist.length) {
-    startDefaultBGM();
+    startDefaultBGM(saved?.mode === "SPECIAL");
     return;
   }
 
@@ -4661,7 +4582,7 @@ function evaluateBGMSchedule() {
 function playNextBGM() {
 
   if (
-    !currentBGMPlaylist.length
+    currentBGMMode === "NO_BGM" || !currentBGMPlaylist.length
   ) {
 
     return;
@@ -4723,6 +4644,7 @@ if (
 
 
   musicElement.addEventListener("error", () => {
+    if (currentBGMMode === "NO_BGM") return;
 
     const track =
       currentBGMPlaylist[
