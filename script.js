@@ -28,6 +28,11 @@ let flyerLoadSequence = 0;
 let defaultBGMPlaylist = [];
 let specialBGMTracks = [];
 let noBGMWindows = [];
+// Owner-only Diary writes this inactive control record through the signed bridge.
+let remoteMusicControl = { paused: false, track: "" };
+let remoteMusicControlSeen = false;
+let remoteMusicLibrary = new Set();
+let remoteControlPollBusy = false;
 
 let currentBGMMode = "NONE";
 
@@ -776,7 +781,7 @@ async function tryPlayBGM() {
     currentBGMMode === "NO_BGM"
   ) return;
 
-  if (getActiveNoBGMWindow()) {
+  if (getPlaybackSilence()) {
     startNoBGM();
     return;
   }
@@ -3768,6 +3773,8 @@ async function loadBGMPlaylist() {
       }
 
 
+      if (isMusicControlURL(original)) continue;
+
       const audioCandidates =
         getAudioURLCandidates(
           original
@@ -3929,7 +3936,7 @@ async function loadBGMPlaylist() {
       silenceWindows
         .sort((a, b) => a.order - b.order);
 
-    if (getActiveNoBGMWindow() || currentBGMMode === "NO_BGM") {
+    if (getPlaybackSilence() || currentBGMMode === "NO_BGM") {
       evaluateBGMSchedule();
       return;
     }
@@ -4326,6 +4333,88 @@ function getActiveProgramSilence(now = new Date()) {
   return null;
 }
 
+function isMusicControlURL(value) {
+  try {
+    const url = new URL(String(value || ""));
+    return url.origin === "https://techmrk1-hub.github.io" &&
+      url.pathname === "/temple-tv/" && url.searchParams.get("bgm-control") === "v1";
+  } catch { return false; }
+}
+
+function isValidMusicURL(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password && !!url.hostname;
+  } catch { return false; }
+}
+
+function applyRemoteMusicRows(rows) {
+  const headers = (rows[0] || []).map(h => String(h || "").trim().toLowerCase().replace(/\s+/g, ""));
+  const urlIndex = headers.indexOf("musicurl"), activeIndex = headers.indexOf("active"), typeIndex = headers.indexOf("type");
+  if (urlIndex < 0 || activeIndex < 0 || typeIndex < 0) throw Error("Invalid music control sheet headers.");
+  const library = new Set(), markers = [];
+  for (const row of rows.slice(1)) {
+    const url = String(row[urlIndex] || "").trim();
+    if (!url) continue;
+    if (isMusicControlURL(url)) { markers.push(row); continue; }
+    const type = String(row[typeIndex] || "DEFAULT").trim().toUpperCase();
+    if (["DEFAULT", "SPECIAL", "SCHEDULED"].includes(type) && isValidMusicURL(url)) library.add(url);
+  }
+  remoteMusicLibrary = library;
+  if (markers.length === 0 && !remoteMusicControlSeen) return;
+  remoteMusicControlSeen = true;
+  if (markers.length !== 1) {
+    remoteMusicControl = { ...remoteMusicControl, paused: true };
+    console.warn("Music control row missing or duplicated; keeping playback paused.");
+    return;
+  }
+  const marker = markers[0], url = new URL(marker[urlIndex]), paused = url.searchParams.get("paused"), track = url.searchParams.get("track") || "";
+  if (String(marker[activeIndex]).trim().toUpperCase() !== "NO" ||
+      String(marker[typeIndex]).trim().toUpperCase() !== "DEFAULT" ||
+      !["0", "1"].includes(paused) || track && (!isValidMusicURL(track) || isMusicControlURL(track))) {
+    remoteMusicControl = { ...remoteMusicControl, paused: true };
+    console.warn("Invalid music control record; keeping playback paused.");
+    return;
+  }
+  remoteMusicControl = { paused: paused === "1", track };
+}
+
+async function pollRemoteMusicControl(evaluate = true) {
+  if (remoteControlPollBusy) return;
+  remoteControlPollBusy = true;
+  try {
+    applyRemoteMusicRows(await fetchCSV(templeContent.bgmSheetURL));
+    if (evaluate) evaluateBGMSchedule();
+  } catch (error) {
+    // A failed read must not unpause a manually paused TV.
+    console.warn("Music control:", error);
+  } finally { remoteControlPollBusy = false; }
+}
+
+function getPlaybackSilence() {
+  return getActiveNoBGMWindow() || remoteMusicControl.paused ||
+    (!!remoteMusicControl.track && !remoteMusicLibrary.has(remoteMusicControl.track));
+}
+
+function getSelectedMusicTrack() {
+  const originalUrl = remoteMusicControl.track;
+  if (!originalUrl || !remoteMusicLibrary.has(originalUrl)) return null;
+  const candidates = getAudioURLCandidates(originalUrl);
+  return { originalUrl, candidates, candidateIndex: 0, url: candidates[0] || originalUrl };
+}
+
+function startManualBGM(track, resumeSeconds = 0) {
+  if (currentBGMMode === "DEFAULT" && musicElement) {
+    savedDefaultIndex = currentBGMIndex;
+    savedDefaultTime = musicElement.currentTime || 0;
+  }
+  currentBGMMode = "MANUAL";
+  currentSpecialSignature = "";
+  currentBGMPlaylist = [track];
+  currentBGMIndex = 0;
+  playCurrentBGMTrack(resumeSeconds);
+}
+
 function getActiveNoBGMWindow(now = new Date()) {
 
   const programSilence = getActiveProgramSilence(now);
@@ -4387,6 +4476,16 @@ function resumeAfterNoBGM() {
   savedNoBGMState =
     null;
 
+
+  const manual = getSelectedMusicTrack();
+  if (manual) {
+    if (saved?.mode === "DEFAULT") {
+      savedDefaultIndex = saved.index;
+      savedDefaultTime = saved.time;
+    }
+    startManualBGM(manual, saved?.mode === "MANUAL" && saved.trackKey === manual.originalUrl ? saved.time || 0 : 0);
+    return;
+  }
 
   const special =
     getActiveSpecialPlaylist();
@@ -4464,7 +4563,7 @@ function resumeAfterNoBGM() {
 
 
   if (defaultBGMPlaylist.length) {
-    startDefaultBGM(saved?.mode === "SPECIAL");
+    startDefaultBGM(saved?.mode === "SPECIAL" || saved?.mode === "MANUAL");
     return;
   }
 
@@ -4487,7 +4586,7 @@ function resumeAfterNoBGM() {
 function evaluateBGMSchedule() {
 
   const silenceWindow =
-    getActiveNoBGMWindow();
+    getPlaybackSilence();
 
 
   if (silenceWindow) {
@@ -4504,6 +4603,15 @@ function evaluateBGMSchedule() {
     return;
   }
 
+
+  const manual = getSelectedMusicTrack();
+  if (manual) {
+    if (currentBGMMode !== "MANUAL" || currentBGMPlaylist[0]?.originalUrl !== manual.originalUrl ||
+        (musicElement?.error && currentBGMPlaylist[0]?.candidates?.[0] !== manual.candidates[0])) {
+      startManualBGM(manual);
+    }
+    return;
+  }
 
   const special =
     getActiveSpecialPlaylist();
@@ -4547,8 +4655,7 @@ function evaluateBGMSchedule() {
 
 
   if (
-    currentBGMMode ===
-    "SPECIAL"
+    currentBGMMode === "SPECIAL" || currentBGMMode === "MANUAL"
   ) {
 
     startDefaultBGM(
@@ -4767,6 +4874,10 @@ async function initializeTempleTV() {
 
 
   /*
+    Load the saved remote command before starting any music.
+  */
+  await pollRemoteMusicControl(false);
+  /*
     Remaining remote content.
   */
 
@@ -4798,7 +4909,9 @@ setInterval(
 );
 
 
-initializeTempleTV();
+initializeTempleTV().finally(() => {
+  setInterval(pollRemoteMusicControl, 5000);
+});
 
 
 /* ==========================================================

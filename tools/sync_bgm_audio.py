@@ -115,9 +115,29 @@ def fetch_rows():
     return list(csv.DictReader(r.text.splitlines()))
 
 
+def is_control_url(url: str) -> bool:
+    try:
+        p = urlparse(url)
+        return p.scheme == "https" and p.netloc == "techmrk1-hub.github.io" and p.path == "/temple-tv/" and parse_qs(p.query).get("bgm-control") == ["v1"]
+    except Exception:
+        return False
+
+
+def manually_selected_url(rows):
+    markers = [row for row in rows if is_control_url((row.get("MusicURL") or "").strip())]
+    if len(markers) != 1:
+        return ""
+    marker = markers[0]
+    if (marker.get("Active") or "").strip().upper() != "NO" or (marker.get("Type") or "").strip().upper() != "DEFAULT":
+        return ""
+    selected = parse_qs(urlparse(marker["MusicURL"]).query).get("track", [""])[0]
+    return selected if any((row.get("MusicURL") or "").strip() == selected and (row.get("Type") or "DEFAULT").strip().upper() in {"DEFAULT", "SPECIAL", "SCHEDULED"} for row in rows) and not is_control_url(selected) else ""
+
+
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     rows = fetch_rows()
+    selected = manually_selected_url(rows)
     mapping = {}
     active_keys = set()
     failures = []
@@ -129,7 +149,7 @@ def main():
             url = (row.get("MusicURL") or "").strip()
             active = (row.get("Active") or "YES").strip().upper()
 
-            if not url or active != "YES":
+            if not url or is_control_url(url) or (active != "YES" and url != selected):
                 continue
 
             if not safe_http_url(url):

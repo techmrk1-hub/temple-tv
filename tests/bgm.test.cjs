@@ -26,7 +26,7 @@ const context = vm.createContext({
   templeContent: {bgmVolume: 0.3, bgmSheetURL: 'bgm', weeklyScheduleSheetURL: 'weekly', specialEventsSheetURL: 'special', upcomingEventsSheetURL: 'upcoming', separator: ' | '},
   setInterval() {}
 });
-const source = readFileSync('script.js', 'utf8').split('initializeTempleTV();')[0];
+const source = readFileSync('script.js', 'utf8').split('initializeTempleTV().finally')[0];
 vm.runInContext(source, context);
 const run = code => vm.runInContext(code, context);
 let checks = 0;
@@ -146,6 +146,41 @@ async function main() {
   audio.play = async function() { this.paused = false; };
   await run('tryPlayBGM()');
   eq(run('bgmAutoplayBlockedLogged'),false);
-  console.log(`Passed ${checks} BGM/schedule regression checks.`);
+  // Remote music player uses one reserved inactive command row.
+  const marker=(paused,track='')=> {
+    const url=new URL('https://techmrk1-hub.github.io/temple-tv/');
+    url.searchParams.set('bgm-control','v1');url.searchParams.set('paused',paused?'1':'0');
+    if(track)url.searchParams.set('track',track);
+    return url.href;
+  };
+  const song='https://example.test/selected.mp3';
+  function apply(paused,track=''){
+    context.rows=[['MusicURL','Type','Active'],[marker(paused,track),'DEFAULT','NO'],[song,'SPECIAL','NO'],['https://example.test/default.mp3','DEFAULT','YES']];
+    run('applyRemoteMusicRows(rows);evaluateBGMSchedule()');
+  }
+  setTime(21,17,0); run('evaluateBGMSchedule()'); dispatch('loadedmetadata');
+  audio.currentTime=68; apply(true);
+  eq(run('remoteMusicControl.paused'),true,'remote pause stored');
+  eq(run('currentBGMMode'),'NO_BGM');eq(audio.paused,true);
+  dispatch('canplay');eq(audio.paused,true,'no autoplay during manual pause');
+  apply(false);dispatch('loadedmetadata');
+  eq(run('currentBGMMode'),'DEFAULT');eq(audio.currentTime,68,'remote play resumes position');
+  apply(false,song);eq(run('currentBGMMode'),'MANUAL');eq(run('currentBGMPlaylist[0].originalUrl'),song,'inactive library track manually selected');
+  dispatch('ended');eq(run('currentBGMMode'),'MANUAL','selected song repeats');
+  audio.currentTime=28;apply(true,song);apply(false,song);dispatch('loadedmetadata');
+  eq(audio.currentTime,28,'manual track resumes exactly');
+  setTime(21,18,25);run('evaluateBGMSchedule()');
+  eq(run('currentBGMMode'),'NO_BGM','puja still pauses manually selected file');
+  apply(false,song);eq(audio.paused,true,'Play cannot override puja silence');
+  setTime(21,19,5);run('evaluateBGMSchedule()');dispatch('loadedmetadata');
+  eq(run('currentBGMMode'),'MANUAL','manual selection resumes after puja');eq(audio.currentTime,28);
+  apply(false);dispatch('loadedmetadata');eq(run('currentBGMMode'),'DEFAULT','Auto playlist restores schedule');eq(audio.currentTime,68);
+  setTime(21,19,15);run('evaluateBGMSchedule()');eq(run('currentBGMMode'),'SPECIAL','auto still honors special playlist');
+  apply(true);run('fetchCSV = async () => { throw Error("temporary network issue") }');await run('pollRemoteMusicControl()');eq(run('remoteMusicControl.paused'),true,'failed polling cannot clear manual pause');
+  apply(false,song);apply(false,'https://example.test/removed.mp3');eq(audio.paused,true,'removed selection stays silent until changed');
+  apply(false);eq(run('currentBGMMode'),'SPECIAL','auto recovers removed selection');
+  context.rows=[['MusicURL','Type','Active'],[marker(false),'DEFAULT','NO'],[marker(false),'DEFAULT','NO']];
+  run('applyRemoteMusicRows(rows);evaluateBGMSchedule()');eq(audio.paused,true,'ambiguous control records fail safe');
+  console.log(`Passed ${checks} BGM/schedule/player regression checks.`);
 }
 main().catch(error => { console.error(error); process.exitCode=1; });
