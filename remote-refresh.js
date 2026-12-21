@@ -88,8 +88,11 @@
       }
 
       if (token && token !== lastToken) {
+        // Navigate to a fresh URL so cached HTML cannot keep an old TV script running.
+        const next = new URL(window.location.href);
+        next.searchParams.set("tv-refresh", token);
         reloading = true;
-        window.location.reload();
+        window.location.replace(next.href);
       }
     } catch (error) {
       console.warn("Remote TV refresh:", error);
