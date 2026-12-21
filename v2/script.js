@@ -15,6 +15,13 @@
     weeklySchedule: [],
     upcomingEvents: [],
     bgmRows: [],
+    bgmReady: false,
+    scheduleReady: false,
+    bgmPollBusy: false,
+    bgmControlSeen: false,
+    bgmSuspended: false,
+    bgmGeneration: 0,
+    bgmMirror: {},
     scenes: [],
     sceneIndex: 0,
     sceneTimer: null,
@@ -544,6 +551,8 @@
     const raw = normalize(url);
     if (!raw) return "";
     const id = driveIdFromUrl(raw);
+    const mirror = state.bgmMirror[raw] || (id && state.bgmMirror[id]);
+    if (mirror?.path) return "../" + mirror.path;
     if (id) return `https://drive.google.com/uc?export=download&id=${encodeURIComponent(id)}`;
     return raw;
   }
@@ -942,12 +951,67 @@
     const start = parseTimeToMinutes(getField(row, "Start Time", "StartTime"));
     const end = parseTimeToMinutes(getField(row, "End Time", "EndTime"));
     const now = currentMinutesInTimezone();
+    if (start !== null && end !== null && end < start) return now >= start || now < end;
     if (start !== null && now < start) return false;
     if (end !== null && now >= end) return false;
     return true;
   }
 
+  function musicControlURL(value) {
+    try {
+      const url = new URL(normalize(value));
+      return url.origin === "https://techmrk1-hub.github.io" &&
+        url.pathname === "/temple-tv/" && url.searchParams.get("bgm-control") === "v1" ? url : null;
+    } catch { return null; }
+  }
+
+  function manualMusicState() {
+    const markers = state.bgmRows.filter(row => musicControlURL(getField(row, "MusicURL")));
+    if (!markers.length && !state.bgmControlSeen) return {paused:false, track:""};
+    state.bgmControlSeen = true;
+    if (markers.length !== 1) return {paused:true, track:""};
+    const row = markers[0], url = musicControlURL(getField(row, "MusicURL"));
+    const paused = url.searchParams.get("paused"), track = url.searchParams.get("track") || "";
+    if (!["0","1"].includes(paused) || upper(getField(row,"Type")) !== "DEFAULT" ||
+        upper(getField(row,"Active")) !== "NO") return {paused:true,track:""};
+    const permitted = !track || state.bgmRows.some(item =>
+      normalize(getField(item,"MusicURL")) === track &&
+      ["DEFAULT","SPECIAL","SCHEDULED"].includes(upper(getField(item,"Type"))) &&
+      /^https:\/\//i.test(track) && !musicControlURL(track));
+    return {paused:paused === "1" || !permitted, track};
+  }
+
+  function isProgramSilence() {
+    const today = getTodayDate(), now = currentMinutesInTimezone();
+    for (const offset of [-1,0,1]) {
+      const date = addDays(today, offset);
+      const upcoming = state.upcomingEvents.filter(row => yes(getField(row,"Active")) &&
+        isSameDate(parseSheetDate(getField(row,"Date")),date))
+        .map(row => ({time:getField(row,"Time"),endTime:getField(row,"EndTime","End Time")}));
+      for (const item of [...scheduleForDate(date), ...upcoming]) {
+        const range = normalize(item.time).split(/\s*(?:[-–—]|\bto\b)\s*/i);
+        let start = parseTimeToMinutes(range[0]);
+        const explicit = parseTimeToMinutes(item.endTime);
+        let rangeEnd = range.length === 2 ? parseTimeToMinutes(range[1]) : null;
+        if (range.length === 2 && !/[AP]M$/i.test(range[0]) && /[AP]M$/i.test(range[1])) {
+          const suffix = range[1].match(/[AP]M$/i)[0];
+          const inferred = parseTimeToMinutes(range[0]+" "+suffix);
+          if (inferred !== null && rangeEnd !== null) start = inferred >= rangeEnd ? (inferred+720)%1440 : inferred;
+        }
+        if (start === null || start >= 1440) continue;
+        let end = explicit ?? rangeEnd ?? start + DEFAULT_END_MINUTES;
+        if (end === start) end = start + DEFAULT_END_MINUTES;
+        else if (end < start) end += 1440;
+        if (now >= offset*1440+start-5 && now < offset*1440+end) return true;
+      }
+    }
+    return false;
+  }
+
   function chooseBgmPlaylist() {
+    if (!state.bgmReady || !state.scheduleReady || isProgramSilence()) return [];
+    const manual = manualMusicState();
+    if (manual.paused) return [];
     const nowDate = getTodayDate();
     const active = state.bgmRows
       .filter(row => yes(getField(row, "Active")))
@@ -955,7 +1019,10 @@
       .filter(bgmTimeMatches)
       .sort((a, b) => numberOr(getField(a, "DisplayOrder", "Display Order"), 999) - numberOr(getField(b, "DisplayOrder", "Display Order"), 999));
 
-    const special = active.filter(row => upper(getField(row, "Type")) === "SPECIAL");
+    if (active.some(row => ["NO BGM","NOBGM","NO_BGM","MUTE","SILENT"].includes(upper(getField(row,"Type"))) &&
+        (!state.bgmControlSeen || normalize(getField(row,"MusicURL")) !== "https://techmrk1-hub.github.io/temple-tv/?bgm-compat=v1"))) return [];
+    if (manual.track) return [audioUrl(manual.track)];
+    const special = active.filter(row => ["SPECIAL","SCHEDULED"].includes(upper(getField(row, "Type"))));
     const defaults = active.filter(row => upper(getField(row, "Type")) === "DEFAULT");
     const chosen = special.length ? special : defaults;
 
@@ -964,7 +1031,9 @@
     return urls;
   }
 
+  const fadeTimers = new Map();
   function fadeAudio(audio, from, to, durationMs, onDone) {
+    if (fadeTimers.has(audio)) clearInterval(fadeTimers.get(audio));
     const steps = 24;
     let step = 0;
     const interval = Math.max(20, Math.floor(durationMs / steps));
@@ -975,23 +1044,38 @@
       audio.volume = clamp(from + (to - from) * progress, 0, 1);
       if (step >= steps) {
         window.clearInterval(timer);
+        fadeTimers.delete(audio);
         audio.volume = clamp(to, 0, 1);
         if (onDone) onDone();
       }
     }, interval);
+    fadeTimers.set(audio,timer);
+  }
+
+  function suspendBgm() {
+    if (!state.bgmSuspended) state.bgmGeneration++;
+    state.bgmSuspended = true;
+    for (const audio of [els.audioA, els.audioB]) {
+      if (fadeTimers.has(audio)) clearInterval(fadeTimers.get(audio));
+      fadeTimers.delete(audio);
+      audio.muted = true;
+      audio.pause();
+    }
   }
 
   async function startAudioUrl(url, crossfade = true) {
-    if (!url) return;
-
+    if (!url || state.bgmSuspended || !chooseBgmPlaylist().length) return;
+    const generation = ++state.bgmGeneration;
     const outgoing = state.activeAudioIndex === 0 ? els.audioA : els.audioB;
     const incoming = state.activeAudioIndex === 0 ? els.audioB : els.audioA;
     incoming.src = url;
+    incoming.muted = false;
     incoming.volume = 0;
     incoming.loop = false;
 
     try {
       await incoming.play();
+      if (generation !== state.bgmGeneration || state.bgmSuspended || !chooseBgmPlaylist().length) { incoming.muted = true; incoming.pause(); return; }
       state.audioBlocked = false;
       const target = state.settings.BgmVolume;
       const fadeMs = crossfade ? 1400 : 350;
@@ -1013,9 +1097,19 @@
   function checkBgmSchedule(force = false) {
     const playlist = chooseBgmPlaylist();
     const signature = playlist.join("||");
-    if (!playlist.length) return;
-
-    if (force || signature !== state.activeBgmSignature) {
+    if (!playlist.length) { suspendBgm(); return; }
+    const wasSuspended = state.bgmSuspended;
+    state.bgmSuspended = false;
+    if (wasSuspended && signature === state.activeBgmSignature) {
+      const current = state.activeAudioIndex === 0 ? els.audioA : els.audioB;
+      if (current.getAttribute("src") === playlist[state.activeBgmTrackIndex]) {
+        current.muted = false;
+        current.volume = state.settings.BgmVolume;
+        current.play().catch(() => { state.audioBlocked = true; });
+        return;
+      }
+    }
+    if (force || wasSuspended || signature !== state.activeBgmSignature) {
       state.activeBgmSignature = signature;
       state.activeBgmPlaylist = playlist;
       state.activeBgmTrackIndex = 0;
@@ -1024,7 +1118,7 @@
   }
 
   function onAudioEnded() {
-    if (!state.activeBgmPlaylist.length) return;
+    if (state.bgmSuspended || !state.activeBgmPlaylist.length) return;
     state.activeBgmTrackIndex = (state.activeBgmTrackIndex + 1) % state.activeBgmPlaylist.length;
     startAudioUrl(state.activeBgmPlaylist[state.activeBgmTrackIndex], false);
   }
@@ -1032,6 +1126,9 @@
   function setupAudio() {
     els.audioA.addEventListener("ended", onAudioEnded);
     els.audioB.addEventListener("ended", onAudioEnded);
+    for (const audio of [els.audioA,els.audioB]) audio.addEventListener("play", () => {
+      if (state.bgmSuspended || !chooseBgmPlaylist().length) suspendBgm();
+    });
 
     const unlock = () => {
       if (state.audioBlocked || els.audioA.paused && els.audioB.paused) {
@@ -1042,6 +1139,26 @@
     document.addEventListener("keydown", unlock);
   }
 
+  async function pollBgm() {
+    if (state.bgmPollBusy) return;
+    state.bgmPollBusy = true;
+    try {
+      const response = await fetch(CONFIG.feeds.bgm + "&_=" + Date.now(), {
+        cache:"no-store", ...(typeof AbortSignal !== "undefined" && AbortSignal.timeout ? {signal:AbortSignal.timeout(12000)} : {})
+      });
+      if (!response.ok) throw Error("BGM sheet unavailable");
+      const rows = csvToObjects(await response.text());
+      if (!rows.length) throw Error("BGM sheet empty");
+      state.bgmRows = rows;
+      state.bgmReady = true;
+      checkBgmSchedule(false);
+    } catch(error) {
+      console.warn("Temple TV V2: music command read failed",error);
+    } finally {
+      state.bgmPollBusy = false;
+    }
+  }
+
   async function loadAllRemoteData(initial = false) {
     state.fetchStats = { success: 0, failed: 0, cache: 0 };
 
@@ -1049,13 +1166,12 @@
     state.settings = parseSettings(settingsRows);
     applySettings();
 
-    const [announcementRows, flyerRows, specialRows, weeklyRows, upcomingRows, bgmRows, displayRows] = await Promise.all([
+    const [announcementRows, flyerRows, specialRows, weeklyRows, upcomingRows, displayRows] = await Promise.all([
       fetchCsvWithCache("announcements", CONFIG.feeds.announcements),
       fetchCsvWithCache("flyers", CONFIG.feeds.flyers),
       fetchCsvWithCache("specialEvents", CONFIG.feeds.specialEvents),
       fetchCsvWithCache("weeklySchedule", CONFIG.feeds.weeklySchedule),
       fetchCsvWithCache("upcomingEvents", CONFIG.feeds.upcomingEvents),
-      fetchCsvWithCache("bgm", CONFIG.feeds.bgm),
       fetchCsvWithCache("displayScenes", CONFIG.feeds.displayScenes)
     ]);
 
@@ -1064,7 +1180,7 @@
     state.specialEvents = specialRows;
     state.weeklySchedule = weeklyRows;
     state.upcomingEvents = upcomingRows;
-    state.bgmRows = bgmRows;
+    state.scheduleReady = true;
 
     updateSchedules();
     updateTickers();
@@ -1094,13 +1210,15 @@
     }, 30 * 1000);
 
     clearInterval(state.bgmCheckTimer);
-    state.bgmCheckTimer = window.setInterval(() => checkBgmSchedule(false), 15 * 1000);
+    state.bgmCheckTimer = window.setInterval(() => { checkBgmSchedule(false); pollBgm(); }, 5000);
   }
 
   async function init() {
     applySettings();
     startTimers();
     setupAudio();
+    fetch("../music/remote/bgm-map.json", {cache:"no-store", ...(typeof AbortSignal !== "undefined" && AbortSignal.timeout ? {signal:AbortSignal.timeout(12000)} : {})}).then(r=>r.ok?r.json():null).then(data=>{if(data?.tracks) { state.bgmMirror=data.tracks; checkBgmSchedule(false); }}).catch(()=>{});
+    pollBgm();
 
     window.addEventListener("online", () => loadAllRemoteData(false));
     window.addEventListener("offline", updateConnectionStatus);

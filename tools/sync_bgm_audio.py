@@ -149,7 +149,8 @@ def main():
             url = (row.get("MusicURL") or "").strip()
             active = (row.get("Active") or "YES").strip().upper()
 
-            if not url or is_control_url(url) or (active != "YES" and url != selected):
+            kind = (row.get("Type") or "DEFAULT").strip().upper()
+            if kind not in {"DEFAULT", "SPECIAL", "SCHEDULED"} or not url or is_control_url(url) or (active != "YES" and url != selected):
                 continue
 
             if not safe_http_url(url):

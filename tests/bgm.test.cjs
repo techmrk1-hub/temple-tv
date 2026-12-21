@@ -181,6 +181,12 @@ async function main() {
   apply(false);eq(run('currentBGMMode'),'SPECIAL','auto recovers removed selection');
   context.rows=[['MusicURL','Type','Active'],[marker(false),'DEFAULT','NO'],[marker(false),'DEFAULT','NO']];
   run('applyRemoteMusicRows(rows);evaluateBGMSchedule()');eq(audio.paused,true,'ambiguous control records fail safe');
+  // A stray play event while paused is actively muted and stopped.
+  audio.paused=false; audio.muted=false; dispatch('play'); eq(audio.paused,true); eq(audio.muted,true);
+  // Older TVs receive the formula-driven row; new TVs prioritize the command.
+  setTime(21,17,0);
+  run("noBGMWindows=[{compatibility:true,weekday:'ALL',startTime:'00:00',endTime:'24:00'}]");
+  apply(false); dispatch('loadedmetadata'); eq(audio.muted,false,'Play ignores stale compatibility window'); eq(audio.paused,false);
   console.log(`Passed ${checks} BGM/schedule/player regression checks.`);
 }
 main().catch(error => { console.error(error); process.exitCode=1; });

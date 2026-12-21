@@ -275,16 +275,10 @@ async function fetchCSV(url) {
   }
 
 
-  const response =
-    await fetch(
-      addCacheBuster(
-        url
-      ),
-      {
-        cache:
-          "no-store"
-      }
-    );
+  const response = await fetch(addCacheBuster(url), {
+    cache: "no-store",
+    ...(typeof AbortSignal !== "undefined" && AbortSignal.timeout ? {signal: AbortSignal.timeout(12000)} : {})
+  });
 
 
   if (
@@ -787,9 +781,11 @@ async function tryPlayBGM() {
   }
 
   try {
+    musicElement.muted = false;
     musicElement.autoplay = true;
     await musicElement.play();
-    if (currentBGMMode === "NO_BGM") {
+    if (currentBGMMode === "NO_BGM" || getPlaybackSilence()) {
+      musicElement.muted = true;
       musicElement.pause();
       return;
     }
@@ -3737,7 +3733,9 @@ async function loadBGMPlaylist() {
           continue;
         }
 
+        const compatibility = String(row[musicIndex] || "").trim() === "https://techmrk1-hub.github.io/temple-tv/?bgm-compat=v1";
         silenceWindows.push({
+          compatibility,
           weekday:
             weekdayIndex >= 0
               ? String(row[weekdayIndex] || "ALL").trim().toUpperCase()
@@ -4423,6 +4421,7 @@ function getActiveNoBGMWindow(now = new Date()) {
 
   return noBGMWindows.find(
     window =>
+      !(window.compatibility && remoteMusicControlSeen) &&
       weekdayMatches(
         window.weekday,
         now
@@ -4443,7 +4442,11 @@ function startNoBGM() {
     currentBGMMode ===
     "NO_BGM"
   ) {
-    if (musicElement && !musicElement.paused) musicElement.pause();
+    if (musicElement) {
+      musicElement.autoplay = false;
+      musicElement.muted = true;
+      if (!musicElement.paused) musicElement.pause();
+    }
     return;
   }
 
@@ -4463,6 +4466,7 @@ function startNoBGM() {
   currentBGMMode = "NO_BGM";
   if (musicElement) {
     musicElement.autoplay = false;
+    musicElement.muted = true;
     musicElement.pause();
   }
 }
@@ -4818,6 +4822,9 @@ if (
     );
 
 
+  musicElement.addEventListener("play", () => {
+    if (currentBGMMode === "NO_BGM" || getPlaybackSilence()) startNoBGM();
+  });
   musicElement.addEventListener("canplay", tryPlayBGM);
   musicElement.addEventListener("loadeddata", tryPlayBGM);
 
@@ -4909,9 +4916,9 @@ setInterval(
 );
 
 
-initializeTempleTV().finally(() => {
-  setInterval(pollRemoteMusicControl, 5000);
-});
+initializeTempleTV().finally(() => {});
+// Start the command watcher independently of other content loading.
+setInterval(pollRemoteMusicControl, 5000);
 
 
 /* ==========================================================
